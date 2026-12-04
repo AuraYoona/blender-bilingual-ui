@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import struct
 import subprocess
@@ -486,6 +487,90 @@ def lookup(catalog: Optional[Catalog], ctx: str, msgid: str) -> str:
     return msgid
 
 
+# ---------------------------------------------------------------------------
+# Format placeholders
+# ---------------------------------------------------------------------------
+# A bilingual entry concatenates two renderings of the same source string and
+# the result is passed to the same formatter as the original.  A placeholder
+# copied from the second half would then be consumed twice: fmt throws
+# fmt::format_error ("argument not found") and printf reads arguments that
+# were never passed.  Only the primary half keeps its placeholders; the
+# second half gets an ellipsis in their place.
+
+_PRINTF_CONVERSION_RE = re.compile(
+    r"%(?!%)(?:[-+ 0#']|\*)*\d*(?:\.(?:\d+|\*))?(?:hh|ll|h|l|j|z|t|L)?[diouxXeEfFgGaAcspn]"
+)
+
+
+def neutralize_format_fields(text: str) -> str:
+    """Replace fmt replacement fields with an ellipsis.
+
+    ``{{`` / ``}}`` are literal braces and stay as they are, as do unbalanced
+    braces (they cannot be parsed as fields).
+    """
+    out: List[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        char = text[index]
+        if char == "{":
+            if text.startswith("{{", index):
+                out.append("{{")
+                index += 2
+                continue
+            depth = 0
+            end = index
+            while end < length:
+                if text[end] == "{":
+                    depth += 1
+                elif text[end] == "}":
+                    depth -= 1
+                    if depth == 0:
+                        break
+                end += 1
+            if depth == 0 and end < length:
+                out.append("…")
+                index = end + 1
+                continue
+        elif char == "}" and text.startswith("}}", index):
+            out.append("}}")
+            index += 2
+            continue
+        out.append(char)
+        index += 1
+    return "".join(out)
+
+
+def neutralize_printf_fields(text: str) -> str:
+    """Replace printf conversions with an ellipsis, keeping ``%%`` escapes."""
+    out: List[str] = []
+    index = 0
+    length = len(text)
+    while index < length:
+        if text[index] == "%":
+            if text.startswith("%%", index):
+                out.append("%%")
+                index += 2
+                continue
+            match = _PRINTF_CONVERSION_RE.match(text, index)
+            if match is not None:
+                out.append("…")
+                index = match.end()
+                continue
+        out.append(text[index])
+        index += 1
+    return "".join(out)
+
+
+def secondary_for_pair(msgid: str, secondary: str) -> str:
+    """Second language text safe to concatenate with *msgid*'s placeholders."""
+    if "{" in msgid and neutralize_format_fields(msgid) != msgid:
+        secondary = neutralize_format_fields(secondary)
+    if "%" in msgid and neutralize_printf_fields(msgid) != msgid:
+        secondary = neutralize_printf_fields(secondary)
+    return secondary
+
+
 def format_pair(primary: str, secondary: str, style: str) -> str:
     if not secondary or primary == secondary:
         return primary
@@ -584,7 +669,9 @@ def build_full_catalog(
         ):
             stats["kept"] += 1
             continue
-        result[(ctx, msgid)] = format_pair(primary, secondary, style)
+        result[(ctx, msgid)] = format_pair(
+            primary, secondary_for_pair(msgid, secondary), style
+        )
         stats["emitted"] += 1
 
     stats["skipped"] = stats["kept"]
@@ -766,7 +853,9 @@ def locale_keys(locale: str) -> List[str]:
 
 
 STATE_VERSION = 2
-CACHE_FORMAT = 1
+# Bumped to 2: bilingual pairs no longer duplicate format placeholders.  The
+# fingerprint change makes existing cached overlays rebuild with the fix.
+CACHE_FORMAT = 2
 
 
 def _state_path() -> str:

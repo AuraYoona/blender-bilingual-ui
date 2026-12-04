@@ -167,6 +167,72 @@ class FormatTests(unittest.TestCase):
         self.assertEqual(lookup(cat, "*", "Missing"), "Missing")
 
 
+class FormatPlaceholderTests(unittest.TestCase):
+    """Bilingual pairs must stay valid for the source's format arguments."""
+
+    def _build(self, zh):
+        orig_load = core_mod.load_catalog
+
+        def fake_load(locale):
+            return zh if canonical_locale(locale) == "zh_HANS" else None
+
+        core_mod.load_catalog = fake_load
+        try:
+            catalog, _stats = core_mod.build_full_catalog(
+                "zh_HANS", "en_US", "A_PAREN_B", max_length=80
+            )
+        finally:
+            core_mod.load_catalog = orig_load
+        return catalog
+
+    def test_fmt_fields_are_not_duplicated(self):
+        catalog = self._build(
+            {
+                ("*", "Modified: {}"): "修改时间: {}",
+                ("*", "Size: {} ({} bytes)"): "大小: {}（{} 字节）",
+                ("*", "{} Frames @ {} FPS"): "{} 帧 @ {} FPS",
+            }
+        )
+        self.assertEqual(
+            catalog[("*", "Modified: {}")], "修改时间: {} (Modified: …)"
+        )
+        self.assertEqual(
+            catalog[("*", "Size: {} ({} bytes)")],
+            "大小: {}（{} 字节） (Size: … (… bytes))",
+        )
+        self.assertEqual(
+            catalog[("*", "{} Frames @ {} FPS")], "{} 帧 @ {} FPS (… Frames @ … FPS)"
+        )
+
+    def test_printf_fields_are_not_duplicated(self):
+        catalog = self._build(
+            {
+                ("*", "Frame %d"): "帧 %d",
+                ("*", "100%% of %s"): "100%% 的 %s",
+            }
+        )
+        self.assertEqual(catalog[("*", "Frame %d")], "帧 %d (Frame …)")
+        self.assertEqual(catalog[("*", "100%% of %s")], "100%% 的 %s (100%% of …)")
+
+    def test_literal_braces_are_untouched(self):
+        catalog = self._build({("*", "Literal {{braces}}"): "字面 {{braces}}"})
+        self.assertEqual(
+            catalog[("*", "Literal {{braces}}")],
+            "字面 {{braces}} (Literal {{braces}})",
+        )
+
+    def test_neutralize_nested_field(self):
+        self.assertEqual(core_mod.neutralize_format_fields("{:>{}}"), "…")
+        self.assertEqual(
+            core_mod.neutralize_format_fields("a {{b}} c {}, d"), "a {{b}} c …, d"
+        )
+
+    def test_neutralize_printf_escapes(self):
+        self.assertEqual(
+            core_mod.neutralize_printf_fields("100%% of %s"), "100%% of …"
+        )
+
+
 class LocaleTests(unittest.TestCase):
     def test_aliases(self):
         self.assertEqual(canonical_locale("zh_CN"), "zh_HANS")
