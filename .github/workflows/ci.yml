@@ -16,7 +16,7 @@ jobs:
         with:
           python-version: "3.13"
       - name: Tests
-        run: python -m unittest tests.test_mo -v
+        run: python -m unittest discover -s tests -v
       - name: Pack
         run: python pack.py
       - uses: actions/upload-artifact@v4

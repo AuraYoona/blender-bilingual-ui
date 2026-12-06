@@ -54,7 +54,40 @@ bl_info = {
 ADDON_ID = __name__
 _registered = False
 _last_locale = ""
+_observed_locale = ""
 _status = "Idle"
+_updating = False
+
+
+def _schedule_apply(delay=0.05, *, debounce=False):
+    # Reloading translations from a button callback can invalidate the UI
+    # that is still handling the event. Apply the latest settings on a timer.
+    if _updating:
+        return
+    timers = bpy.app.timers
+    if timers.is_registered(_deferred_apply):
+        if not debounce:
+            return
+        timers.unregister(_deferred_apply)
+    timers.register(_deferred_apply, first_interval=delay, persistent=True)
+
+
+def _on_enable_changed(self, context):
+    _schedule_apply(0.15)
+
+
+def _on_display_changed(self, context):
+    if self.enabled:
+        _schedule_apply()
+
+
+def _on_pair_changed(self, context):
+    if _updating:
+        return
+    if self.mode == "FOLLOW_UI":
+        self.mode = "FIXED"
+    if self.enabled:
+        _schedule_apply(0.35, debounce=True)
 
 
 # ---------------------------------------------------------------------------
@@ -110,7 +143,7 @@ class BilingualPreferences(AddonPreferences):
         name="Enable Bilingual UI",
         description="Write bilingual catalogs over Blender's interface translations",
         default=True,
-        update=lambda self, context: _on_enable_changed(),
+        update=_on_enable_changed,
     )
 
     mode: EnumProperty(
@@ -124,7 +157,7 @@ class BilingualPreferences(AddonPreferences):
         name="Front Language",
         description="Language shown first in the bilingual string",
         items=_locale_items,
-        update=lambda self, context: _on_pair_changed(),
+        update=_on_pair_changed,
     )
 
     language_b: EnumProperty(
@@ -132,7 +165,7 @@ class BilingualPreferences(AddonPreferences):
         description="Language shown second (typically English)",
         items=_locale_items,
         default=0,
-        update=lambda self, context: _on_pair_changed(),
+        update=_on_pair_changed,
     )
 
     display_mode: EnumProperty(
@@ -140,7 +173,7 @@ class BilingualPreferences(AddonPreferences):
         description="Front only, back only, or both languages",
         items=DISPLAY_ITEMS,
         default="BILINGUAL",
-        update=lambda self, context: _on_display_changed(),
+        update=_on_display_changed,
     )
 
     show_header_switch: BoolProperty(
@@ -295,7 +328,7 @@ def _header_label(prefs) -> str:
 # ---------------------------------------------------------------------------
 
 def apply_bilingual(report=None) -> str:
-    global _status, _last_locale, _registered
+    global _status, _registered
     prefs = _prefs()
     if prefs is None:
         _status = "Preferences unavailable"
@@ -321,13 +354,11 @@ def apply_bilingual(report=None) -> str:
         prefs.last_report = _status
         return _status
 
-    current = core.current_locale()
-
     def progress(msg: str):
         if report:
             report({"INFO"}, msg)
 
-    targets = _write_targets(prefs, front, back)
+    targets = _write_targets(front, back)
     if not targets:
         _status = (
             "English has no translation catalog. Pick a non-English Front or Back language."
@@ -354,7 +385,6 @@ def apply_bilingual(report=None) -> str:
                     fingerprint=fingerprint, official_locale=host
                 )
             _registered = True
-            _last_locale = core.current_locale()
             _status = _format_status(display, front, back, cached=True)
             prefs.last_report = _status
             _schedule_warmup(prefs, front, back, targets)
@@ -371,7 +401,7 @@ def apply_bilingual(report=None) -> str:
 
     if catalog is None:
         _status = "Building…"
-        items, stats = _build_overlay_items(prefs, front, back, progress)
+        items, stats = _build_overlay_items(prefs, front, back, targets, progress)
         if not items:
             if display != "BILINGUAL":
                 source = front if display == "FRONT" else back
@@ -402,7 +432,6 @@ def apply_bilingual(report=None) -> str:
             official_locale=targets[0] if targets else front,
         )
     _registered = True
-    _last_locale = core.current_locale()
     _status = _format_status(
         display, front, back, stats=stats, written=written, cached=bool(catalog)
     )
@@ -442,34 +471,26 @@ def _pair_from_prefs(prefs):
     return front, back
 
 
-def _write_targets(prefs, front: str, back: str = "") -> list[str]:
-    """The single locale folder Blender will load the overlay from.
-
-    English has no blender.mo. If the UI is English, host the overlay in the
-    first non-English language of the pair and switch the UI to that locale.
-    """
+def _write_targets(front: str, back: str) -> list[str]:
+    """Choose the host locale without activating it before its catalog is ready."""
     current = core.current_locale()
     if not core.is_english(current) and core.overlay_folders_for(current):
         return [current]
+    # English has no blender.mo; use the first non-English language in the pair.
     host = core.pick_host_locale(front, back, current)
-    if host:
-        if core.canonical_locale(current) != host:
-            core.set_ui_language(host)
-        return [host]
-    return []
+    return [host] if host else []
 
 
-def _build_overlay_items(prefs, front: str, back: str, progress):
-    targets = _write_targets(prefs, front, back)
+def _build_overlay_items(prefs, front: str, back: str, targets, progress):
     items = []
     totals = {"emitted": 0, "kept": 0, "locales": 0}
     display = getattr(prefs, "display_mode", "BILINGUAL")
-    current = core.current_locale()
+    host = targets[0]
 
     if display == "FRONT":
-        catalog, stats = core.build_mono_catalog(front, seed_locale=current, progress=progress)
+        catalog, stats = core.build_mono_catalog(front, seed_locale=host, progress=progress)
     elif display == "BACK":
-        catalog, stats = core.build_mono_catalog(back, seed_locale=current, progress=progress)
+        catalog, stats = core.build_mono_catalog(back, seed_locale=host, progress=progress)
     else:
         catalog, stats = core.build_full_catalog(
             front,
@@ -566,86 +587,39 @@ def _warmup_step():
     return None
 
 
-def clear_bilingual():
-    global _status, _registered
-    prefs = _prefs()
-    if prefs is None or prefs.rename_workspaces:
-        core.restore_workspace_names(core.current_locale())
-    restore = core.restore_overlays()
-    _registered = False
-    _status = (
-        f"Cleared · restored {restore.get('restored', 0)} official catalogs, "
-        f"removed {restore.get('removed', 0)} overlays"
-    )
-    if prefs is not None:
-        prefs.last_report = _status
-
-
-_updating = False
 _msgbus_owner = object()
 
 
-def _on_enable_changed():
-    global _updating
-    if _updating:
-        return
-    if not bpy.app.timers.is_registered(_deferred_apply):
-        bpy.app.timers.register(_deferred_apply, first_interval=0.15)
-
-
-def _on_display_changed():
-    global _updating
-    if _updating:
-        return
-    prefs = _prefs()
-    if prefs is None or not prefs.enabled:
-        return
-    if not bpy.app.timers.is_registered(_deferred_apply):
-        bpy.app.timers.register(_deferred_apply, first_interval=0.05)
-
-
-def _on_pair_changed():
-    global _updating
-    if _updating:
-        return
-    prefs = _prefs()
-    if prefs is None:
-        return
-    if prefs.mode == "FOLLOW_UI":
-        prefs.mode = "FIXED"
-    if not prefs.enabled:
-        return
-    if bpy.app.timers.is_registered(_deferred_apply):
-        bpy.app.timers.unregister(_deferred_apply)
-    bpy.app.timers.register(_deferred_apply, first_interval=0.35)
-
-
 def _deferred_apply():
-    global _updating
+    global _last_locale, _observed_locale, _status, _updating
     _updating = True
     try:
         apply_bilingual()
     except Exception as exc:
-        global _status
         _status = f"Error: {exc}"
         prefs = _prefs()
         if prefs is not None:
             prefs.last_report = _status
+    else:
+        _last_locale = core.current_locale()
     finally:
         _updating = False
+        # Ignore delayed notifications for our own language bounce, while
+        # allowing the slower fallback poller to retry a failed refresh.
+        _observed_locale = core.current_locale()
+        core.redraw_ui()
     return None
 
 
-def _watch_language():
+def _watch_language(*, retry_failed=False):
+    if _updating:
+        return
     prefs = _prefs()
     if prefs is None or not prefs.enabled or not prefs.auto_refresh:
         return
-    current = core.current_locale()
-    global _last_locale
-    if current == _last_locale:
-        return
-    if not bpy.app.timers.is_registered(_deferred_apply):
-        bpy.app.timers.register(_deferred_apply, first_interval=0.2)
+    previous = _last_locale if retry_failed else _observed_locale
+    if core.current_locale() != previous:
+        _schedule_apply(0.2)
 
 
 def _subscribe_language():
@@ -663,7 +637,7 @@ def _subscribe_language():
 
 
 def _poll_language():
-    _watch_language()
+    _watch_language(retry_failed=True)
     return 2.0
 
 
@@ -678,12 +652,7 @@ class BILINGUAL_OT_apply(Operator):
     bl_options = {"REGISTER"}
 
     def execute(self, context):
-        try:
-            msg = apply_bilingual(report=self.report)
-        except Exception as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        self.report({"INFO"}, msg)
+        _schedule_apply()
         return {"FINISHED"}
 
 
@@ -695,11 +664,11 @@ class BILINGUAL_OT_clear(Operator):
 
     def execute(self, context):
         prefs = _prefs()
-        if prefs is not None and prefs.enabled:
+        if prefs is None:
+            return {"CANCELLED"}
+        if prefs.enabled:
             prefs.enabled = False
-        else:
-            clear_bilingual()
-        self.report({"INFO"}, "Bilingual UI cleared")
+        _schedule_apply()
         return {"FINISHED"}
 
 
@@ -753,22 +722,14 @@ class BILINGUAL_OT_cycle_display(Operator):
         prefs = _prefs()
         if prefs is None:
             return {"CANCELLED"}
-        global _updating
-        _updating = True
-        try:
-            if not prefs.enabled:
-                prefs.display_mode = "BILINGUAL"
-                prefs.enabled = True
-            else:
-                current = prefs.display_mode if prefs.display_mode in DISPLAY_ORDER else "BILINGUAL"
-                prefs.display_mode = DISPLAY_ORDER[(DISPLAY_ORDER.index(current) + 1) % len(DISPLAY_ORDER)]
-            msg = apply_bilingual(report=self.report)
-        except Exception as exc:
-            self.report({"ERROR"}, str(exc))
-            return {"CANCELLED"}
-        finally:
-            _updating = False
-        self.report({"INFO"}, msg)
+        # The preference callbacks queue the reload after this event returns.
+        if not prefs.enabled:
+            prefs.display_mode = "BILINGUAL"
+            prefs.enabled = True
+        else:
+            current = prefs.display_mode
+            index = DISPLAY_ORDER.index(current) if current in DISPLAY_ORDER else -1
+            prefs.display_mode = DISPLAY_ORDER[(index + 1) % len(DISPLAY_ORDER)]
         return {"FINISHED"}
 
 
@@ -894,8 +855,8 @@ def register():
         bpy.types.TOPBAR_HT_upper_bar.append(_draw_topbar)
     _subscribe_language()
     prefs = _prefs()
-    if prefs is not None and prefs.enabled and not bpy.app.timers.is_registered(_deferred_apply):
-        bpy.app.timers.register(_deferred_apply, first_interval=0.4)
+    if prefs is not None and prefs.enabled:
+        _schedule_apply(0.4)
 
 
 def unregister():

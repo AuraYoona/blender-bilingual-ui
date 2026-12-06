@@ -14,6 +14,7 @@ import shutil
 import struct
 import subprocess
 import sys
+import tempfile
 from collections import OrderedDict
 from typing import Callable, Dict, Iterable, List, Optional, Tuple
 
@@ -1276,8 +1277,8 @@ def _dir_link(src: str, dst: str) -> bool:
         flags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
         result = subprocess.run(
             ["cmd", "/c", "mklink", "/J", dst, src],
-            capture_output=True,
-            text=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
             creationflags=flags,
         )
         return result.returncode == 0
@@ -1385,15 +1386,29 @@ def _remove_link(path: str) -> None:
         pass
 
 
+def _path_key(path: str) -> str:
+    return os.path.normcase(os.path.normpath(path))
+
+
+def _linked_locale_path(path: str) -> bool:
+    parent = os.path.dirname(path)
+    locale_dir = os.path.dirname(parent)
+    return any(_is_link(p) for p in (parent, locale_dir, os.path.dirname(locale_dir)))
+
+
 def user_mo_path(locale: str, folder: Optional[str] = None, prepare: bool = True) -> str:
     name = folder or locale_folder_name(locale)
     root = user_locale_root(create=prepare)
     if not root or not name:
         return ""
     loc_dir = os.path.join(root, name)
-    if prepare and _is_link(loc_dir):
-        _remove_link(loc_dir)
-    return os.path.join(loc_dir, "LC_MESSAGES", "blender.mo")
+    path = os.path.join(loc_dir, "LC_MESSAGES", "blender.mo")
+    if prepare:
+        if not _is_link(root) and _is_link(loc_dir):
+            _remove_link(loc_dir)
+        if _linked_locale_path(path):
+            raise OSError(f"Cannot write an overlay through a linked locale directory: {loc_dir}")
+    return path
 
 
 def _write_mo_safe(path: str, catalog: Catalog) -> None:
@@ -1428,6 +1443,10 @@ def unload_catalogs(avoid: str = "") -> str:
     view = prefs.view
     current = view.language
     avoid_norm = canonical_locale(avoid) if avoid else ""
+    if avoid_norm and is_english(current_locale()):
+        # English has no mapped catalog. Do not load another locale's overlay
+        # right before we might need to remove it.
+        return current
     for candidate in BOUNCE_CANDIDATES:
         if candidate == current:
             continue
@@ -1441,52 +1460,72 @@ def unload_catalogs(avoid: str = "") -> str:
     return current
 
 
+def _copy_cached_mo(source: str, path: str) -> None:
+    """Leave the live catalog intact if copying or replacing it fails."""
+    directory = os.path.dirname(path)
+    os.makedirs(directory, exist_ok=True)
+    fd, staged = tempfile.mkstemp(dir=directory, prefix="blender-", suffix=".mo.tmp")
+    os.close(fd)
+    try:
+        shutil.copyfile(source, staged)
+        try:
+            os.replace(staged, path)
+        except PermissionError:
+            # Windows can allow renaming a mapped catalog but not overwriting
+            # it. Keep the old file until the staged replacement is live.
+            if not os.path.isfile(path):
+                raise
+            old = staged + ".old"
+            os.replace(path, old)
+            try:
+                os.replace(staged, path)
+            except OSError:
+                os.replace(old, path)
+                raise
+            try:
+                os.remove(old)
+            except OSError:
+                pass
+    finally:
+        try:
+            os.remove(staged)
+        except FileNotFoundError:
+            pass
+
+
 def swap_overlay_files(fingerprint: str, targets: Iterable[str]) -> bool:
-    """Replace live blender.mo files with a cached overlay. Fast path for the header switch."""
+    """Replace installed add-on overlays with the cached display mode."""
     cache_mo = cached_overlay_path(fingerprint)
     if not cache_mo or not os.path.isfile(cache_mo):
         return False
+    state = _load_state()
+    written = {_path_key(path) for path in state.get("user_written") or []}
     paths: List[str] = []
+    host = ""
     for loc in targets:
         for folder in overlay_folders_for(loc):
             path = user_mo_path(loc, folder=folder, prepare=False)
-            if path:
-                paths.append(path)
+            if _path_key(path) not in written or not os.path.isfile(path) or _linked_locale_path(path):
+                # Use the full install path to prepare new locale folders.
+                return False
+            paths.append(path)
+            if not host:
+                host = canonical_locale(loc)
     if not paths:
         return False
-    host = ""
-    for loc in targets:
-        if overlay_folders_for(loc):
-            host = canonical_locale(loc)
-            break
+
     previous = unload_catalogs(avoid=host)
-    restore_to = host if host else previous
+    restore_to = previous
     try:
-        state = _load_state()
-        written = list(state.get("user_written") or [])
         for path in paths:
-            os.makedirs(os.path.dirname(path), exist_ok=True)
-            if os.path.isfile(path):
-                stale = path + ".old"
-                try:
-                    os.replace(path, stale)
-                except OSError:
-                    pass
-                else:
-                    try:
-                        os.remove(stale)
-                    except OSError:
-                        pass
-            shutil.copy2(cache_mo, path)
-            if path not in written:
-                written.append(path)
-        state["user_written"] = written
+            _copy_cached_mo(cache_mo, path)
         state["fingerprint"] = fingerprint
         _save_state(state)
+        restore_to = host
     except OSError:
-        restore_language(restore_to)
         return False
-    restore_language(restore_to)
+    finally:
+        restore_language(restore_to)
     return True
 
 
@@ -1517,7 +1556,6 @@ def restore_language(language: str) -> None:
         view.language = language
     except Exception:
         pass
-    redraw_ui()
 
 
 def install_overlays(
@@ -1557,7 +1595,8 @@ def install_overlays(
             host = canonical_locale(loc)
             break
     previous = unload_catalogs(avoid=host)
-    restore_to = host if host else previous
+    restore_to = previous
+    complete = False
     try:
         keep_paths = set()
         for loc, cat in items:
@@ -1566,7 +1605,7 @@ def install_overlays(
             for folder in overlay_folders_for(loc):
                 path = user_mo_path(loc, folder=folder)
                 if path:
-                    keep_paths.add(os.path.normpath(path))
+                    keep_paths.add(path)
         _purge_user_files(state, keep_paths=keep_paths, stats=stats)
 
         bridge = ensure_user_locale_bridge(overlay_folders)
@@ -1593,8 +1632,7 @@ def install_overlays(
                 if not user_path:
                     continue
                 if cache_mo and os.path.isfile(cache_mo):
-                    os.makedirs(os.path.dirname(user_path), exist_ok=True)
-                    shutil.copy2(cache_mo, user_path)
+                    _copy_cached_mo(cache_mo, user_path)
                 else:
                     _write_mo_safe(user_path, catalog)
                 stats["user_written"] += 1
@@ -1605,7 +1643,7 @@ def install_overlays(
                 state["junctions"] = [
                     p
                     for p in state["junctions"]
-                    if os.path.normpath(p) != os.path.normpath(loc_dir)
+                    if _path_key(p) != _path_key(loc_dir)
                 ]
                 if progress:
                     progress(f"Wrote {locale} as {folder} ({len(catalog)} strings)")
@@ -1615,9 +1653,14 @@ def install_overlays(
                 )
         if fingerprint:
             state["fingerprint"] = fingerprint
+        complete = True
     finally:
-        _save_state(state)
-        restore_language(restore_to)
+        try:
+            _save_state(state)
+            if complete:
+                restore_to = host or previous
+        finally:
+            restore_language(restore_to)
 
     return stats
 
@@ -1632,12 +1675,16 @@ def _purge_user_files(
         stats = {}
     stats.setdefault("removed", 0)
     stats.setdefault("failed", 0)
-    keep = {os.path.normpath(p) for p in (keep_paths or set())}
+    keep = {_path_key(p) for p in (keep_paths or set())}
 
     remaining_written = []
     remaining_copied = []
     for path in list(state.get("copied_mo") or []) + list(state.get("user_written") or []):
-        if os.path.normpath(path) in keep:
+        if _linked_locale_path(path):
+            # Stale state can refer to a locale that was replaced by a bridge
+            # to Blender's installation. It is no longer a user overlay.
+            continue
+        if _path_key(path) in keep:
             if path in (state.get("copied_mo") or []):
                 remaining_copied.append(path)
             else:
@@ -1750,6 +1797,8 @@ def restore_overlays(progress: Optional[Callable[[str], None]] = None) -> Dict[s
 
 
 def redraw_ui() -> None:
+    if bpy.app.background:
+        return
     wm = bpy.context.window_manager
     if wm is None:
         return
@@ -1759,6 +1808,10 @@ def redraw_ui() -> None:
             continue
         for area in screen.areas:
             area.tag_redraw()
+        # TOPBAR is window-global and is absent from screen.areas. Request
+        # Blender's screen layout update without changing bar visibility.
+        with bpy.context.temp_override(window=window):
+            screen.show_statusbar = screen.show_statusbar
 
 
 def refresh_translations() -> None:
